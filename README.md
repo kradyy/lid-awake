@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/lid-awake-hero.jpg" alt="A closed MacBook still running in the dark" width="100%">
+</p>
+
 # lid-awake
 
 Keep your Mac running with the lid closed.
