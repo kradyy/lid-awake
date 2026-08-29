@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+# lid-awake: temporarily keep a Mac awake when the lid is closed.
+# Uses pmset SleepDisabled. caffeinate cannot do this.
+set -euo pipefail
+
+VERSION="1.0.0"
+PMSET="/usr/bin/pmset"
+STATE_DIR="${HOME}/Library/Application Support/lid-awake"
+PID_FILE="${STATE_DIR}/timer.pid"
+END_FILE="${STATE_DIR}/until"
+SUDOERS_PATH="/etc/sudoers.d/lid-awake"
+
+mkdir -p "$STATE_DIR"
+
+usage() {
+  cat <<'EOF'
+Temporarily keep this Mac awake with the lid closed.
+
+  lid-awake              Show whether lid-close sleep is blocked
+  lid-awake on           Block lid-close sleep until you turn it off
+  lid-awake 2h           Block it for 2 hours, then restore normal sleep
+  lid-awake 30m          Block it for 30 minutes
+  lid-awake off          Restore normal lid-close sleep
+  lid-awake install      Allow the toggle without typing your password each time
+  lid-awake uninstall    Restore sleep and remove that permission
+  lid-awake version      Print the version
+
+Plug in for long or heavy work. Do not leave this on overnight.
+EOF
+}
+
+die() {
+  echo "$1" >&2
+  exit 1
+}
+
+require_macos() {
+  [[ "$(uname -s)" == "Darwin" ]] || die "lid-awake only works on macOS."
+}
+
+sleep_disabled() {
+  local v
+  v="$("$PMSET" -g 2>/dev/null | awk '/SleepDisabled/{print $2}')"
+  [[ "${v:-0}" == "1" ]]
+}
+
+pmset_disable_sleep() {
+  sudo "$PMSET" -a disablesleep "$1"
+}
+
+sudoers_body() {
+  cat <<EOF
+# Allow lid-awake to toggle lid-close sleep without a password.
+# Scoped to these two pmset invocations only.
+$(whoami) ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1
+EOF
+}
+
+admin_shell() {
+  local cmd="$1"
+  osascript -e "do shell script \"${cmd}\" with administrator privileges" >/dev/null
+}
+
+cancel_timer() {
+  if [[ -f "$PID_FILE" ]]; then
+    local pid
+    pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+    if [[ -n "${pid:-}" ]] && kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" 2>/dev/null || true
+    fi
+  fi
+  rm -f "$PID_FILE" "$END_FILE"
+}
+
+parse_duration() {
+  local spec="$1"
+  local hours=0
+  local mins=0
+  if [[ "$spec" =~ ^([0-9]+)h([0-9]+)m$ ]]; then
+    hours="${BASH_REMATCH[1]}"
+    mins="${BASH_REMATCH[2]}"
+  elif [[ "$spec" =~ ^([0-9]+)h$ ]]; then
+    hours="${BASH_REMATCH[1]}"
+  elif [[ "$spec" =~ ^([0-9]+)m$ ]]; then
+    mins="${BASH_REMATCH[1]}"
+  elif [[ "$spec" =~ ^([0-9]+)$ ]]; then
+    mins="${BASH_REMATCH[1]}"
+  else
+    return 1
+  fi
+  echo $((hours * 3600 + mins * 60))
+}
+
+start_timer() {
+  local seconds="$1"
+  local end
+  end="$(($(date +%s) + seconds))"
+  echo "$end" > "$END_FILE"
+  nohup bash -c "
+    sleep '$seconds'
+    rm -f $(printf '%q' "$PID_FILE") $(printf '%q' "$END_FILE")
+    sudo $(printf '%q' "$PMSET") -a disablesleep 0
+  " >/dev/null 2>&1 &
+  disown || true
+  echo $! > "$PID_FILE"
+}
+
+status_text() {
+  if sleep_disabled; then
+    echo "Lid-close sleep is OFF. Closing the lid will keep the Mac running."
+    if [[ -f "$END_FILE" ]]; then
+      local end now left
+      end="$(cat "$END_FILE")"
+      now="$(date +%s)"
+      left=$((end - now))
+      if (( left > 0 )); then
+        echo "Auto-off in $((left / 3600))h $(((left % 3600) / 60))m."
+      fi
+    else
+      echo "No timer. Run: lid-awake off"
+    fi
+  else
+    echo "Lid-close sleep is normal. Closing the lid will sleep the Mac."
+  fi
+}
+
+cmd_on() {
+  cancel_timer
+  pmset_disable_sleep 1
+  if ! sleep_disabled; then
+    die "Could not disable lid-close sleep. Run: lid-awake install"
+  fi
+  echo "Closing the lid will not sleep the Mac."
+  echo "When you are done: lid-awake off"
+}
+
+cmd_timed() {
+  local seconds="$1"
+  local spec="$2"
+  cancel_timer
+  pmset_disable_sleep 1
+  if ! sleep_disabled; then
+    die "Could not disable lid-close sleep. Run: lid-awake install"
+  fi
+  start_timer "$seconds"
+  echo "Closing the lid will not sleep the Mac for ${spec}."
+  echo "Restore early with: lid-awake off"
+}
+
+cmd_off() {
+  cancel_timer
+  pmset_disable_sleep 0
+  echo "Normal lid-close sleep restored."
+}
+
+cmd_install() {
+  local tmp
+  tmp="$(mktemp)"
+  sudoers_body > "$tmp"
+  admin_shell "cp $(printf '%q' "$tmp") $(printf '%q' "$SUDOERS_PATH") && chmod 440 $(printf '%q' "$SUDOERS_PATH") && chown root:wheel $(printf '%q' "$SUDOERS_PATH")"
+  rm -f "$tmp"
+  if sudo -n "$PMSET" -a disablesleep 0 2>/dev/null; then
+    echo "Installed. You can now run lid-awake without a password."
+  else
+    die "Install finished, but passwordless pmset did not work. Check /etc/sudoers.d/lid-awake"
+  fi
+}
+
+cmd_uninstall() {
+  cancel_timer || true
+  sudo -n "$PMSET" -a disablesleep 0 2>/dev/null || sudo "$PMSET" -a disablesleep 0 || true
+  if [[ -f "$SUDOERS_PATH" ]]; then
+    admin_shell "rm -f $(printf '%q' "$SUDOERS_PATH")"
+  fi
+  echo "Uninstalled. Lid-close sleep is back to normal."
+}
+
+main() {
+  require_macos
+  local arg="${1:-status}"
+  case "$arg" in
+    -h|--help|help)
+      usage
+      ;;
+    -v|--version|version)
+      echo "lid-awake ${VERSION}"
+      ;;
+    status)
+      status_text
+      ;;
+    on|stay)
+      cmd_on
+      ;;
+    off)
+      cmd_off
+      ;;
+    install)
+      cmd_install
+      ;;
+    uninstall)
+      cmd_uninstall
+      ;;
+    *)
+      local seconds
+      if seconds="$(parse_duration "$arg")"; then
+        if (( seconds < 60 )); then
+          die "Minimum duration is 1m."
+        fi
+        cmd_timed "$seconds" "$arg"
+      else
+        usage >&2
+        exit 1
+      fi
+      ;;
+  esac
+}
+
+main "$@"
